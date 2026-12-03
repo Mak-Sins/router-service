@@ -2,8 +2,8 @@
 
 ## 1. Service Scaffold and Configuration
 
-- [ ] 1.1 Create the Java 21/Spring Boot Maven service and Maven Wrapper on the Router feature branch; verify the project builds and the application context starts.
-- [ ] 1.2 Add environment-based RabbitMQ connection, destination URL, timeout, retry, topology, and readiness configuration with validation; verify invalid or missing required values fail startup and readiness is healthy only with valid configuration and a usable broker connection.
+- [x] 1.1 Create the Java 21/Spring Boot Maven service and Maven Wrapper on the Router feature branch; verify the project builds and the application context starts.
+- [x] 1.2 Add environment-based RabbitMQ connection, destination URL, timeout, retry, topology, and readiness configuration with validation; verify invalid or missing required values fail startup and readiness is healthy only with valid configuration and a usable broker connection.
 
 ## 2. RabbitMQ Topology and Delivery Control
 
