@@ -18,6 +18,7 @@ class RouterPropertiesValidationTests {
 						"router.rabbitmq.username=router-test",
 						"router.rabbitmq.password=router-test",
 						"router.rabbitmq.connection-timeout=2s",
+						"router.rabbitmq.publisher-confirm-timeout=5s",
 						"router.online-order-service-url=http://localhost:18081",
 						"router.in-store-order-service-url=http://localhost:18082",
 						"router.http.connect-timeout=1s",
@@ -59,6 +60,12 @@ class RouterPropertiesValidationTests {
 	@Test
 	void rejectsNonPositiveHttpTimeouts() {
 		propertiesContext("router.http.connect-timeout=0s").run(context ->
+				assertThat(context).hasFailed());
+	}
+
+	@Test
+	void rejectsNonPositivePublisherConfirmTimeouts() {
+		propertiesContext("router.rabbitmq.publisher-confirm-timeout=0s").run(context ->
 				assertThat(context).hasFailed());
 	}
 

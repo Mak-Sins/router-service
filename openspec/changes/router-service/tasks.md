@@ -7,8 +7,8 @@
 
 ## 2. RabbitMQ Topology and Delivery Control
 
-- [ ] 2.1 Declare the configured durable input, retry, and dead-letter exchanges and quorum queues, including retry TTL/dead-letter routing with at-least-once transfer; verify RabbitMQ integration tests observe the expected bindings and persistent topology.
-- [ ] 2.2 Implement manual source acknowledgments and mandatory retry/DLQ publishing with publisher-confirm and returned-message handling; verify a source is acknowledged only after a confirmed, routable publication and remains unacknowledged when publishing fails or is unroutable.
+- [x] 2.1 Declare the configured durable input, retry, and dead-letter exchanges and quorum queues, including retry TTL/dead-letter routing with at-least-once transfer; verify RabbitMQ integration tests observe the expected bindings and persistent topology.
+- [x] 2.2 Implement manual source acknowledgments and mandatory retry/DLQ publishing with publisher-confirm and returned-message handling; verify a source is acknowledged only after a confirmed, routable publication and remains unacknowledged when publishing fails or is unroutable.
 
 ## 3. Order Validation and Synchronous Routing
 

@@ -54,12 +54,19 @@ public record RouterProperties(
 			@Min(1) @Max(65535) int port,
 			@NotBlank String username,
 			@NotBlank String password,
-			@NotNull Duration connectionTimeout) {
+			@NotNull Duration connectionTimeout,
+			@NotNull Duration publisherConfirmTimeout) {
 
 		@AssertTrue(message = "RabbitMQ connection timeout must be positive.")
 		public boolean isConnectionTimeoutPositive() {
 			return connectionTimeout == null
 					|| (!connectionTimeout.isNegative() && !connectionTimeout.isZero());
+		}
+
+		@AssertTrue(message = "RabbitMQ publisher confirm timeout must be positive.")
+		public boolean isPublisherConfirmTimeoutPositive() {
+			return publisherConfirmTimeout == null
+					|| (!publisherConfirmTimeout.isNegative() && !publisherConfirmTimeout.isZero());
 		}
 	}
 
