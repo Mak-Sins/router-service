@@ -12,8 +12,8 @@
 
 ## 3. Order Validation and Synchronous Routing
 
-- [ ] 3.1 Validate JSON and the supported version 1 order envelope using platform-owned contract fixtures; verify malformed JSON, invalid required fields, unsupported versions/types, and invalid retry metadata go directly to the DLQ without downstream HTTP calls or retry publication.
-- [ ] 3.2 Forward the unchanged valid order body to exactly one configured destination based on `orderType`; verify online and in-store requests reach only their matching endpoint, and `200`/`201` responses complete and acknowledge the source delivery.
+- [x] 3.1 Validate JSON and the supported version 1 order envelope using platform-owned contract fixtures; verify malformed JSON, invalid required fields, unsupported versions/types, and invalid retry metadata go directly to the DLQ without downstream HTTP calls or retry publication.
+- [x] 3.2 Forward the unchanged valid order body to exactly one configured destination based on `orderType`; verify online and in-store requests reach only their matching endpoint, and `200`/`201` responses complete and acknowledge the source delivery.
 
 ## 4. Bounded Downstream Retries
 

@@ -17,7 +17,8 @@ import org.springframework.test.web.servlet.MockMvc;
 		"RABBITMQ_PASSWORD=router-test",
 		"RABBITMQ_CONNECTION_TIMEOUT=500ms",
 		"ONLINE_ORDER_SERVICE_URL=http://localhost:18081",
-		"IN_STORE_ORDER_SERVICE_URL=http://localhost:18082"
+		"IN_STORE_ORDER_SERVICE_URL=http://localhost:18082",
+		"spring.rabbitmq.listener.simple.auto-startup=false"
 })
 @AutoConfigureMockMvc
 class RabbitUnavailableReadinessTests {

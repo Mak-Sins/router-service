@@ -1,0 +1,324 @@
+package com.foodordering.routerservice;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
+
+import com.rabbitmq.client.Channel;
+import com.rabbitmq.client.GetResponse;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.annotation.DirtiesContext;
+import org.springframework.amqp.core.Message;
+import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageProperties;
+import org.springframework.amqp.rabbit.connection.Connection;
+import org.springframework.amqp.rabbit.connection.ConnectionFactory;
+import org.springframework.amqp.rabbit.core.RabbitAdmin;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.DockerImageName;
+
+@Testcontainers
+@SpringBootTest
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
+class OrderRoutingIntegrationTests {
+
+	private static final String RABBITMQ_USER = "router-test";
+	private static final String RABBITMQ_PASSWORD = "router-test";
+	private static final Path PLATFORM_CONTRACTS = platformContractsPath();
+	private static final HttpServer downstreamServer = startDownstreamServer();
+	private static final AtomicInteger onlineStatus = new AtomicInteger(201);
+	private static final AtomicInteger inStoreStatus = new AtomicInteger(201);
+	private static final AtomicInteger onlineCalls = new AtomicInteger();
+	private static final AtomicInteger inStoreCalls = new AtomicInteger();
+	private static final AtomicReference<byte[]> onlineBody = new AtomicReference<>();
+	private static final AtomicReference<byte[]> inStoreBody = new AtomicReference<>();
+
+	@Container
+	private static final GenericContainer<?> rabbit = new GenericContainer<>(
+			DockerImageName.parse("rabbitmq:4-management"))
+			.withEnv("RABBITMQ_DEFAULT_USER", RABBITMQ_USER)
+			.withEnv("RABBITMQ_DEFAULT_PASS", RABBITMQ_PASSWORD)
+			.withExposedPorts(5672)
+			.waitingFor(Wait.forLogMessage(".*Server startup complete.*", 1));
+
+	@Autowired
+	private ConnectionFactory connectionFactory;
+
+	@Autowired
+	private RabbitAdmin rabbitAdmin;
+
+	@Autowired
+	private RabbitTemplate rabbitTemplate;
+
+	@Autowired
+	private RouterProperties properties;
+
+	@DynamicPropertySource
+	static void configureServices(DynamicPropertyRegistry registry) {
+		registry.add("RABBITMQ_HOST", rabbit::getHost);
+		registry.add("RABBITMQ_PORT", rabbit::getFirstMappedPort);
+		registry.add("RABBITMQ_USER", () -> RABBITMQ_USER);
+		registry.add("RABBITMQ_PASSWORD", () -> RABBITMQ_PASSWORD);
+		registry.add("ONLINE_ORDER_SERVICE_URL", () -> serviceUrl("online"));
+		registry.add("IN_STORE_ORDER_SERVICE_URL", () -> serviceUrl("in-store"));
+	}
+
+	@BeforeAll
+	static void requirePlatformContractFiles() {
+		if (!Files.isRegularFile(PLATFORM_CONTRACTS.resolve("order-v1.schema.json"))
+				|| !Files.isDirectory(PLATFORM_CONTRACTS.resolve("fixtures/valid"))
+				|| !Files.isDirectory(PLATFORM_CONTRACTS.resolve("fixtures/invalid"))) {
+			throw new IllegalStateException("Platform contract files were not found in " + PLATFORM_CONTRACTS
+					+ "; set FOOD_ORDERING_PLATFORM_DIR to the food-ordering-platform checkout.");
+		}
+	}
+
+	@AfterAll
+	static void stopDownstreamServer() {
+		downstreamServer.stop(0);
+	}
+
+	@BeforeEach
+	void resetQueuesAndDownstream() {
+		RouterProperties.Topology topology = properties.topology();
+		rabbitAdmin.purgeQueue(topology.inputQueue(), true);
+		topology.retryQueues().forEach(queue -> rabbitAdmin.purgeQueue(queue, true));
+		rabbitAdmin.purgeQueue(topology.deadLetterQueue(), true);
+		onlineStatus.set(201);
+		inStoreStatus.set(201);
+		onlineCalls.set(0);
+		inStoreCalls.set(0);
+		onlineBody.set(null);
+		inStoreBody.set(null);
+	}
+
+	@Test
+	void routesValidOnlineAndInStoreFixturesUnchangedToOnlyTheirMatchingService() throws Exception {
+		byte[] onlineOrder = readFixture("fixtures/valid/online-order.json");
+		onlineStatus.set(201);
+		publishOrder(onlineOrder);
+
+		await(() -> onlineCalls.get() == 1);
+		assertThat(onlineBody.get()).containsExactly(onlineOrder);
+		assertThat(inStoreCalls).hasValue(0);
+
+		byte[] inStoreOrder = readFixture("fixtures/valid/in-store-order.json");
+		inStoreStatus.set(200);
+		publishOrder(inStoreOrder);
+
+		await(() -> inStoreCalls.get() == 1);
+		assertThat(inStoreBody.get()).containsExactly(inStoreOrder);
+		assertThat(onlineCalls).hasValue(1);
+		assertNoDeadLettersOrRetries();
+	}
+
+	@Test
+	void deadLettersEveryInvalidPlatformFixtureWithoutHttpCallsOrRetries() throws Exception {
+		List<Path> fixtures;
+		try (Stream<Path> paths = Files.list(PLATFORM_CONTRACTS.resolve("fixtures/invalid"))) {
+			fixtures = paths.filter(path -> path.getFileName().toString().endsWith(".json"))
+					.sorted(Comparator.naturalOrder())
+					.toList();
+		}
+		if (fixtures.isEmpty()) {
+			throw new IllegalStateException("No invalid platform contract fixtures were found in "
+					+ PLATFORM_CONTRACTS.resolve("fixtures/invalid"));
+		}
+
+		for (Path fixture : fixtures) {
+			byte[] body = Files.readAllBytes(fixture);
+			publishOrder(body);
+			GetResponse deadLetter = awaitDeadLetter();
+
+			assertThat(deadLetter.getBody()).containsExactly(body);
+			assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
+			assertThat(header(deadLetter, "x-failure-reason"))
+					.isEqualTo(expectedFailureReason(fixture.getFileName().toString()));
+			assertThat(onlineCalls).hasValue(0);
+			assertThat(inStoreCalls).hasValue(0);
+			assertNoRetryMessages();
+		}
+	}
+
+	@Test
+	void deadLettersMalformedJsonWithoutHttpCallsOrRetries() throws Exception {
+		byte[] malformedJson = "{\"schemaVersion\":".getBytes(StandardCharsets.UTF_8);
+		publishOrder(malformedJson);
+
+		GetResponse deadLetter = awaitDeadLetter();
+
+		assertThat(deadLetter.getBody()).containsExactly(malformedJson);
+		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("invalid_json");
+		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
+		assertThat(onlineCalls).hasValue(0);
+		assertThat(inStoreCalls).hasValue(0);
+		assertNoRetryMessages();
+	}
+
+	@Test
+	void deadLettersInvalidRetryMetadataAndPreservesItsOriginalValue() throws Exception {
+		byte[] validOrder = readFixture("fixtures/valid/online-order.json");
+		publishOrder(validOrder, -1);
+
+		GetResponse deadLetter = awaitDeadLetter();
+
+		assertThat(deadLetter.getBody()).containsExactly(validOrder);
+		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("invalid_retry_count");
+		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("-1");
+		assertThat(onlineCalls).hasValue(0);
+		assertThat(inStoreCalls).hasValue(0);
+		assertNoRetryMessages();
+	}
+
+	private void publishOrder(byte[] body) {
+		publishOrder(body, null);
+	}
+
+	private void publishOrder(byte[] body, Object retryCount) {
+		MessageProperties messageProperties = new MessageProperties();
+		messageProperties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
+		messageProperties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+		if (retryCount != null) {
+			messageProperties.setHeader("x-retry-count", retryCount);
+		}
+		rabbitTemplate.send(
+				properties.topology().inputExchange(),
+				properties.topology().inputRoutingKey(),
+				new Message(body, messageProperties));
+	}
+
+	private GetResponse awaitDeadLetter() throws Exception {
+		try (Connection connection = connectionFactory.createConnection();
+				Channel channel = connection.createChannel(false)) {
+			GetResponse message = pollForMessage(channel, properties.topology().deadLetterQueue());
+			assertThat(message).as("Expected the invalid order to be dead-lettered").isNotNull();
+			channel.basicAck(message.getEnvelope().getDeliveryTag(), false);
+			return message;
+		}
+	}
+
+	private void assertNoDeadLettersOrRetries() throws Exception {
+		assertThat(pollQueueMessageCount(properties.topology().deadLetterQueue())).isZero();
+		assertNoRetryMessages();
+	}
+
+	private void assertNoRetryMessages() throws Exception {
+		for (String queue : properties.topology().retryQueues()) {
+			assertThat(pollQueueMessageCount(queue)).as("Retry queue %s should remain empty", queue).isZero();
+		}
+	}
+
+	private long pollQueueMessageCount(String queue) throws Exception {
+		try (Connection connection = connectionFactory.createConnection();
+				Channel channel = connection.createChannel(false)) {
+			return channel.messageCount(queue);
+		}
+	}
+
+	private static GetResponse pollForMessage(Channel channel, String queue)
+			throws IOException, InterruptedException {
+		long deadline = System.nanoTime() + 5_000_000_000L;
+		while (System.nanoTime() < deadline) {
+			GetResponse message = channel.basicGet(queue, false);
+			if (message != null) {
+				return message;
+			}
+			Thread.sleep(25);
+		}
+		return null;
+	}
+
+	private static String header(GetResponse message, String name) {
+		Map<String, Object> headers = message.getProps().getHeaders();
+		Object value = headers == null ? null : headers.get(name);
+		return value == null ? null : value.toString();
+	}
+
+	private static String expectedFailureReason(String fixtureName) {
+		if ("unsupported-schema-version.json".equals(fixtureName)) {
+			return "unsupported_schema_version";
+		}
+		if ("unsupported-order-type.json".equals(fixtureName)) {
+			return "unsupported_order_type";
+		}
+		return "invalid_order";
+	}
+
+	private static byte[] readFixture(String relativePath) throws IOException {
+		return Files.readAllBytes(PLATFORM_CONTRACTS.resolve(relativePath));
+	}
+
+	private static Path platformContractsPath() {
+		String platformDir = System.getenv().getOrDefault("FOOD_ORDERING_PLATFORM_DIR", "../food-ordering-platform");
+		return Path.of(platformDir).toAbsolutePath().normalize().resolve("contracts");
+	}
+
+	private static String serviceUrl(String path) {
+		return "http://127.0.0.1:" + downstreamServer.getAddress().getPort() + "/" + path;
+	}
+
+	private static HttpServer startDownstreamServer() {
+		try {
+			HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+			server.createContext("/online/api/v1/orders", exchange ->
+					respond(exchange, onlineStatus, onlineCalls, onlineBody));
+			server.createContext("/in-store/api/v1/orders", exchange ->
+					respond(exchange, inStoreStatus, inStoreCalls, inStoreBody));
+			server.start();
+			return server;
+		} catch (IOException exception) {
+			throw new IllegalStateException("Could not start downstream test server.", exception);
+		}
+	}
+
+	private static void respond(
+			HttpExchange exchange,
+			AtomicInteger status,
+			AtomicInteger calls,
+			AtomicReference<byte[]> body) throws IOException {
+		try (exchange) {
+			body.set(exchange.getRequestBody().readAllBytes());
+			calls.incrementAndGet();
+			exchange.sendResponseHeaders(status.get(), -1);
+		}
+	}
+
+	private static void await(CheckedCondition condition) throws Exception {
+		long deadline = System.nanoTime() + 5_000_000_000L;
+		while (System.nanoTime() < deadline) {
+			if (condition.isTrue()) {
+				return;
+			}
+			Thread.sleep(25);
+		}
+		assertThat(condition.isTrue()).as("Expected downstream routing to complete").isTrue();
+	}
+
+	@FunctionalInterface
+	private interface CheckedCondition {
+		boolean isTrue() throws Exception;
+	}
+}

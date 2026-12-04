@@ -40,7 +40,8 @@ import org.testcontainers.utility.DockerImageName;
 @Testcontainers
 @SpringBootTest(properties = {
 		"ONLINE_ORDER_SERVICE_URL=http://localhost:18081",
-		"IN_STORE_ORDER_SERVICE_URL=http://localhost:18082"
+		"IN_STORE_ORDER_SERVICE_URL=http://localhost:18082",
+		"spring.rabbitmq.listener.simple.auto-startup=false"
 })
 class RabbitReliabilityIntegrationTests {
 

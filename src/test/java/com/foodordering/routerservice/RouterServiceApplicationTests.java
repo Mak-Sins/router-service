@@ -8,7 +8,8 @@ import org.springframework.boot.test.context.SpringBootTest;
 		"RABBITMQ_USER=router-test",
 		"RABBITMQ_PASSWORD=router-test",
 		"ONLINE_ORDER_SERVICE_URL=http://localhost:18081",
-		"IN_STORE_ORDER_SERVICE_URL=http://localhost:18082"
+		"IN_STORE_ORDER_SERVICE_URL=http://localhost:18082",
+		"spring.rabbitmq.listener.simple.auto-startup=false"
 })
 class RouterServiceApplicationTests {
 
