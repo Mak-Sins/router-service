@@ -18,6 +18,8 @@ public class OrderDeliveryListener {
 
 	private static final String RETRY_COUNT_HEADER = "x-retry-count";
 	private static final String FAILURE_REASON_HEADER = "x-failure-reason";
+	private static final String NON_RETRYABLE_HTTP_STATUS = "non_retryable_http_status";
+	private static final String RETRIES_EXHAUSTED = "retries_exhausted";
 
 	private final OrderEnvelopeValidator validator;
 	private final OrderServiceHttpClient orderServiceHttpClient;
@@ -72,7 +74,7 @@ public class OrderDeliveryListener {
 			return;
 		}
 
-		deadLetter(message, "non_retryable_http_status", retryCount, channel);
+		deadLetter(message, NON_RETRYABLE_HTTP_STATUS, retryCount, channel);
 	}
 
 	private void retryOrDeadLetter(
@@ -84,7 +86,7 @@ public class OrderDeliveryListener {
 				retryAfter,
 				Instant.now());
 		if (retryPlan.isEmpty()) {
-			deadLetter(message, "retries_exhausted", retryCount, channel);
+			deadLetter(message, RETRIES_EXHAUSTED, retryCount, channel);
 			return;
 		}
 

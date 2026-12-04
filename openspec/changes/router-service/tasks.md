@@ -22,7 +22,7 @@
 
 ## 5. Dead-Letter Diagnostics and End-to-End Reliability
 
-- [ ] 5.1 Add stable `x-failure-reason` values and preserve the original message body and diagnostic headers for invalid input, non-retryable `4xx`, and exhausted retries; verify each terminal path publishes the expected metadata.
+- [x] 5.1 Add stable `x-failure-reason` values and preserve the original message body and diagnostic headers for invalid input, non-retryable `4xx`, and exhausted retries; verify each terminal path publishes the expected metadata.
 - [ ] 5.2 Exercise the complete delivery lifecycle with RabbitMQ and downstream test servers, including confirmed/routable retry and DLQ publication, publication failure, broker redelivery, and downstream commit before source acknowledgment; verify no source is lost and duplicate delivery remains safe through Order Service idempotency.
 
 ## 6. Container Packaging and Runbook

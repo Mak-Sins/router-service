@@ -49,6 +49,9 @@ class OrderRoutingIntegrationTests {
 
 	private static final String RABBITMQ_USER = "router-test";
 	private static final String RABBITMQ_PASSWORD = "router-test";
+	private static final Map<String, Object> DIAGNOSTIC_HEADERS = Map.of(
+			"trace-id", "trace-test",
+			"x-correlation-id", "correlation-test");
 	private static final Path PLATFORM_CONTRACTS = platformContractsPath();
 	private static final HttpServer downstreamServer = startDownstreamServer();
 	private static final AtomicInteger onlineStatus = new AtomicInteger(201);
@@ -164,13 +167,14 @@ class OrderRoutingIntegrationTests {
 
 		for (Path fixture : fixtures) {
 			byte[] body = Files.readAllBytes(fixture);
-			publishOrder(body);
+			publishOrder(body, null, DIAGNOSTIC_HEADERS);
 			GetResponse deadLetter = awaitDeadLetter();
 
 			assertThat(deadLetter.getBody()).containsExactly(body);
 			assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
 			assertThat(header(deadLetter, "x-failure-reason"))
 					.isEqualTo(expectedFailureReason(fixture.getFileName().toString()));
+			assertDiagnosticHeadersPreserved(deadLetter);
 			assertThat(onlineCalls).hasValue(0);
 			assertThat(inStoreCalls).hasValue(0);
 			assertNoRetryMessages();
@@ -180,13 +184,14 @@ class OrderRoutingIntegrationTests {
 	@Test
 	void deadLettersMalformedJsonWithoutHttpCallsOrRetries() throws Exception {
 		byte[] malformedJson = "{\"schemaVersion\":".getBytes(StandardCharsets.UTF_8);
-		publishOrder(malformedJson);
+		publishOrder(malformedJson, null, DIAGNOSTIC_HEADERS);
 
 		GetResponse deadLetter = awaitDeadLetter();
 
 		assertThat(deadLetter.getBody()).containsExactly(malformedJson);
 		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("invalid_json");
 		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
+		assertDiagnosticHeadersPreserved(deadLetter);
 		assertThat(onlineCalls).hasValue(0);
 		assertThat(inStoreCalls).hasValue(0);
 		assertNoRetryMessages();
@@ -195,13 +200,14 @@ class OrderRoutingIntegrationTests {
 	@Test
 	void deadLettersInvalidRetryMetadataAndPreservesItsOriginalValue() throws Exception {
 		byte[] validOrder = readFixture("fixtures/valid/online-order.json");
-		publishOrder(validOrder, -1);
+		publishOrder(validOrder, -1, DIAGNOSTIC_HEADERS);
 
 		GetResponse deadLetter = awaitDeadLetter();
 
 		assertThat(deadLetter.getBody()).containsExactly(validOrder);
 		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("invalid_retry_count");
 		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("-1");
+		assertDiagnosticHeadersPreserved(deadLetter);
 		assertThat(onlineCalls).hasValue(0);
 		assertThat(inStoreCalls).hasValue(0);
 		assertNoRetryMessages();
@@ -252,12 +258,15 @@ class OrderRoutingIntegrationTests {
 	@Test
 	void deadLettersNonRetryableResponsesWithoutPublishingARetry() throws Exception {
 		onlineStatus.set(400);
-		publishOrder(readFixture("fixtures/valid/online-order.json"));
+		byte[] order = readFixture("fixtures/valid/online-order.json");
+		publishOrder(order, null, DIAGNOSTIC_HEADERS);
 
 		GetResponse deadLetter = awaitDeadLetter();
 
+		assertThat(deadLetter.getBody()).containsExactly(order);
 		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("non_retryable_http_status");
 		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
+		assertDiagnosticHeadersPreserved(deadLetter);
 		assertThat(onlineCalls).hasValue(1);
 		assertNoRetryMessages();
 	}
@@ -265,12 +274,15 @@ class OrderRoutingIntegrationTests {
 	@Test
 	void deadLettersAfterTheConfiguredNumberOfRetries() throws Exception {
 		onlineStatus.set(503);
-		publishOrder(readFixture("fixtures/valid/online-order.json"));
+		byte[] order = readFixture("fixtures/valid/online-order.json");
+		publishOrder(order, null, DIAGNOSTIC_HEADERS);
 
 		GetResponse deadLetter = awaitDeadLetter();
 
+		assertThat(deadLetter.getBody()).containsExactly(order);
 		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("retries_exhausted");
 		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("3");
+		assertDiagnosticHeadersPreserved(deadLetter);
 		assertThat(onlineCalls).hasValue(4);
 		assertNoRetryMessages();
 	}
@@ -291,9 +303,14 @@ class OrderRoutingIntegrationTests {
 	}
 
 	private void publishOrder(byte[] body, Object retryCount) {
+		publishOrder(body, retryCount, Map.of());
+	}
+
+	private void publishOrder(byte[] body, Object retryCount, Map<String, Object> headers) {
 		MessageProperties messageProperties = new MessageProperties();
 		messageProperties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
 		messageProperties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
+		headers.forEach(messageProperties::setHeader);
 		if (retryCount != null) {
 			messageProperties.setHeader("x-retry-count", retryCount);
 		}
@@ -301,6 +318,11 @@ class OrderRoutingIntegrationTests {
 				properties.topology().inputExchange(),
 				properties.topology().inputRoutingKey(),
 				new Message(body, messageProperties));
+	}
+
+	private static void assertDiagnosticHeadersPreserved(GetResponse message) {
+		assertThat(header(message, "trace-id")).isEqualTo("trace-test");
+		assertThat(header(message, "x-correlation-id")).isEqualTo("correlation-test");
 	}
 
 	private GetResponse awaitDeadLetter() throws Exception {
