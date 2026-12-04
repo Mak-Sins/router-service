@@ -183,7 +183,7 @@ class RabbitReliabilityIntegrationTests {
 				topology.deadLetterExchange(),
 				topology.deadLetterRoutingKey(),
 				null);
-		rabbitTemplate.send(topology.inputExchange(), topology.inputRoutingKey(), message());
+		rabbitTemplate.send(topology.inputExchange(), topology.inputRoutingKey(), message(1));
 		rabbitAdmin.removeBinding(binding);
 
 		Connection connection = connectionFactory.createConnection();
@@ -211,6 +211,7 @@ class RabbitReliabilityIntegrationTests {
 			GetResponse redelivered = pollForDelivery(redeliveryChannel, topology.inputQueue());
 			assertThat(redelivered).isNotNull();
 			assertThat(redelivered.getBody()).containsExactly(BODY);
+			assertThat(redelivered.getProps().getHeaders().get("x-retry-count")).isEqualTo(1);
 			redeliveryChannel.basicAck(redelivered.getEnvelope().getDeliveryTag(), false);
 		}
 	}
@@ -263,10 +264,17 @@ class RabbitReliabilityIntegrationTests {
 	}
 
 	private static Message message() {
+		return message(null);
+	}
+
+	private static Message message(Integer retryCount) {
 		MessageProperties messageProperties = new MessageProperties();
 		messageProperties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
 		messageProperties.setContentType(MessageProperties.CONTENT_TYPE_JSON);
 		messageProperties.setHeader("trace-id", "trace-test");
+		if (retryCount != null) {
+			messageProperties.setHeader("x-retry-count", retryCount);
+		}
 		return new Message(BODY, messageProperties);
 	}
 

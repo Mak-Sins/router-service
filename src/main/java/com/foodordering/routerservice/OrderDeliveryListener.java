@@ -1,7 +1,9 @@
 package com.foodordering.routerservice;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.Map;
+import java.util.Optional;
 
 import com.rabbitmq.client.Channel;
 import org.springframework.amqp.core.Message;
@@ -9,6 +11,7 @@ import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.core.MessagePropertiesBuilder;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
 
 @Component
 public class OrderDeliveryListener {
@@ -19,14 +22,17 @@ public class OrderDeliveryListener {
 	private final OrderEnvelopeValidator validator;
 	private final OrderServiceHttpClient orderServiceHttpClient;
 	private final ConfirmedRabbitPublisher publisher;
+	private final RouterProperties properties;
 
 	public OrderDeliveryListener(
 			OrderEnvelopeValidator validator,
 			OrderServiceHttpClient orderServiceHttpClient,
-			ConfirmedRabbitPublisher publisher) {
+			ConfirmedRabbitPublisher publisher,
+			RouterProperties properties) {
 		this.validator = validator;
 		this.orderServiceHttpClient = orderServiceHttpClient;
 		this.publisher = publisher;
+		this.properties = properties;
 	}
 
 	@RabbitListener(queues = "${router.topology.input-queue}")
@@ -34,31 +40,73 @@ public class OrderDeliveryListener {
 		Map<String, Object> headers = message.getMessageProperties().getHeaders();
 		RetryCount retryCount = retryCount(headers);
 		if (!retryCount.valid()) {
-			deadLetter(message, OrderEnvelopeValidator.FailureReason.INVALID_RETRY_COUNT, retryCount, channel);
+			deadLetter(
+					message,
+					OrderEnvelopeValidator.FailureReason.INVALID_RETRY_COUNT.headerValue(),
+					retryCount,
+					channel);
 			return;
 		}
 
 		OrderEnvelopeValidator.ValidationResult result = validator.validate(message.getBody());
 		if (!result.isValid()) {
-			deadLetter(message, result.failureReason(), retryCount, channel);
+			deadLetter(message, result.failureReason().headerValue(), retryCount, channel);
 			return;
 		}
 
-		int responseStatus = orderServiceHttpClient.submit(result.orderType(), message.getBody());
-		if (responseStatus != 200 && responseStatus != 201) {
-			throw new OrderServiceResponseException(responseStatus);
+		OrderServiceHttpClient.Response response;
+		try {
+			response = orderServiceHttpClient.submit(result.orderType(), message.getBody());
+		} catch (ResourceAccessException exception) {
+			retryOrDeadLetter(message, retryCount, null, channel);
+			return;
 		}
-		channel.basicAck(message.getMessageProperties().getDeliveryTag(), false);
+
+		if (response.statusCode() == 200 || response.statusCode() == 201) {
+			channel.basicAck(message.getMessageProperties().getDeliveryTag(), false);
+			return;
+		}
+		if (isTransientStatus(response.statusCode())) {
+			String retryAfter = response.statusCode() == 429 ? response.retryAfter() : null;
+			retryOrDeadLetter(message, retryCount, retryAfter, channel);
+			return;
+		}
+
+		deadLetter(message, "non_retryable_http_status", retryCount, channel);
+	}
+
+	private void retryOrDeadLetter(
+			Message message, RetryCount retryCount, String retryAfter, Channel channel) throws IOException {
+		Optional<RetryPolicy.RetryPlan> retryPlan = RetryPolicy.select(
+				properties.retry(),
+				properties.topology(),
+				retryCount.value(),
+				retryAfter,
+				Instant.now());
+		if (retryPlan.isEmpty()) {
+			deadLetter(message, "retries_exhausted", retryCount, channel);
+			return;
+		}
+
+		RetryPolicy.RetryPlan plan = retryPlan.get();
+		MessageProperties messageProperties =
+				MessagePropertiesBuilder.fromClonedProperties(message.getMessageProperties()).build();
+		messageProperties.setHeader(RETRY_COUNT_HEADER, plan.retryCount());
+		publisher.publishRetryAndAcknowledge(
+				new Message(message.getBody(), messageProperties),
+				plan.retryQueue(),
+				channel,
+				message.getMessageProperties().getDeliveryTag());
 	}
 
 	private void deadLetter(
 			Message source,
-			OrderEnvelopeValidator.FailureReason failureReason,
+			String failureReason,
 			RetryCount retryCount,
 			Channel channel) throws IOException {
 		MessageProperties messageProperties =
 				MessagePropertiesBuilder.fromClonedProperties(source.getMessageProperties()).build();
-		messageProperties.setHeader(FAILURE_REASON_HEADER, failureReason.headerValue());
+		messageProperties.setHeader(FAILURE_REASON_HEADER, failureReason);
 		if (retryCount.value() != null) {
 			messageProperties.setHeader(RETRY_COUNT_HEADER, retryCount.value());
 		}
@@ -66,6 +114,10 @@ public class OrderDeliveryListener {
 				new Message(source.getBody(), messageProperties),
 				channel,
 				source.getMessageProperties().getDeliveryTag());
+	}
+
+	private static boolean isTransientStatus(int statusCode) {
+		return statusCode == 408 || statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
 	}
 
 	private static RetryCount retryCount(Map<String, Object> headers) {
@@ -85,12 +137,5 @@ public class OrderDeliveryListener {
 	}
 
 	private record RetryCount(boolean valid, Integer value) {
-	}
-
-	static class OrderServiceResponseException extends RuntimeException {
-
-		OrderServiceResponseException(int status) {
-			super("Order Service returned unexpected HTTP status " + status + ".");
-		}
 	}
 }

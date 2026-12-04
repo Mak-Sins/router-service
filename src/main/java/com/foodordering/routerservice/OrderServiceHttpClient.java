@@ -3,6 +3,7 @@ package com.foodordering.routerservice;
 import java.net.URI;
 import java.net.http.HttpClient;
 
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -26,7 +27,7 @@ public class OrderServiceHttpClient {
 		this.restClient = RestClient.builder().requestFactory(requestFactory).build();
 	}
 
-	public int submit(OrderEnvelopeValidator.OrderType orderType, byte[] orderBody) {
+	public Response submit(OrderEnvelopeValidator.OrderType orderType, byte[] orderBody) {
 		URI destination = switch (orderType) {
 			case ONLINE -> ordersUri(properties.onlineOrderServiceUrl());
 			case IN_STORE -> ordersUri(properties.inStoreOrderServiceUrl());
@@ -35,7 +36,9 @@ public class OrderServiceHttpClient {
 				.uri(destination)
 				.contentType(MediaType.APPLICATION_JSON)
 				.body(orderBody)
-				.exchange((request, response) -> response.getStatusCode().value());
+				.exchange((request, response) -> new Response(
+						response.getStatusCode().value(),
+						response.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)));
 	}
 
 	private static URI ordersUri(URI serviceUrl) {
@@ -44,5 +47,8 @@ public class OrderServiceHttpClient {
 			base = base.substring(0, base.length() - 1);
 		}
 		return URI.create(base + ORDERS_PATH);
+	}
+
+	public record Response(int statusCode, String retryAfter) {
 	}
 }

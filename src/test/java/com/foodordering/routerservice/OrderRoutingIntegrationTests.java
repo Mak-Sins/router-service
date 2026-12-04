@@ -25,11 +25,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageDeliveryMode;
+import org.springframework.amqp.core.MessageListenerContainer;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.connection.Connection;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitAdmin;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -51,8 +53,10 @@ class OrderRoutingIntegrationTests {
 	private static final HttpServer downstreamServer = startDownstreamServer();
 	private static final AtomicInteger onlineStatus = new AtomicInteger(201);
 	private static final AtomicInteger inStoreStatus = new AtomicInteger(201);
+	private static final AtomicInteger onlineDelayMillis = new AtomicInteger();
 	private static final AtomicInteger onlineCalls = new AtomicInteger();
 	private static final AtomicInteger inStoreCalls = new AtomicInteger();
+	private static final AtomicReference<String> onlineRetryAfter = new AtomicReference<>();
 	private static final AtomicReference<byte[]> onlineBody = new AtomicReference<>();
 	private static final AtomicReference<byte[]> inStoreBody = new AtomicReference<>();
 
@@ -74,6 +78,9 @@ class OrderRoutingIntegrationTests {
 	private RabbitTemplate rabbitTemplate;
 
 	@Autowired
+	private RabbitListenerEndpointRegistry listenerRegistry;
+
+	@Autowired
 	private RouterProperties properties;
 
 	@DynamicPropertySource
@@ -84,6 +91,9 @@ class OrderRoutingIntegrationTests {
 		registry.add("RABBITMQ_PASSWORD", () -> RABBITMQ_PASSWORD);
 		registry.add("ONLINE_ORDER_SERVICE_URL", () -> serviceUrl("online"));
 		registry.add("IN_STORE_ORDER_SERVICE_URL", () -> serviceUrl("in-store"));
+		registry.add("ROUTER_HTTP_RESPONSE_TIMEOUT", () -> "250ms");
+		registry.add("ROUTER_RETRY_DELAY_TIERS", () -> "3s,4s,5s,6s,7s");
+		registry.add("ROUTER_RETRY_AFTER_MAX", () -> "7s");
 	}
 
 	@BeforeAll
@@ -103,16 +113,20 @@ class OrderRoutingIntegrationTests {
 
 	@BeforeEach
 	void resetQueuesAndDownstream() {
+		listenerRegistry.getListenerContainers().forEach(container -> container.stop());
 		RouterProperties.Topology topology = properties.topology();
-		rabbitAdmin.purgeQueue(topology.inputQueue(), true);
-		topology.retryQueues().forEach(queue -> rabbitAdmin.purgeQueue(queue, true));
-		rabbitAdmin.purgeQueue(topology.deadLetterQueue(), true);
+		rabbitAdmin.purgeQueue(topology.inputQueue(), false);
+		topology.retryQueues().forEach(queue -> rabbitAdmin.purgeQueue(queue, false));
+		rabbitAdmin.purgeQueue(topology.deadLetterQueue(), false);
 		onlineStatus.set(201);
 		inStoreStatus.set(201);
+		onlineDelayMillis.set(0);
 		onlineCalls.set(0);
 		inStoreCalls.set(0);
+		onlineRetryAfter.set(null);
 		onlineBody.set(null);
 		inStoreBody.set(null);
+		listenerRegistry.getListenerContainers().forEach(container -> container.start());
 	}
 
 	@Test
@@ -193,6 +207,85 @@ class OrderRoutingIntegrationTests {
 		assertNoRetryMessages();
 	}
 
+	@Test
+	void retries408429AndServerErrorsThroughTheConfiguredRetryPath() throws Exception {
+		byte[] order = readFixture("fixtures/valid/online-order.json");
+		int expectedCalls = 0;
+		for (int status : List.of(408, 429, 500, 503)) {
+			onlineStatus.set(status);
+			publishOrder(order);
+
+			GetResponse retry = awaitRetry(0);
+
+			assertThat(retry.getBody()).containsExactly(order);
+			assertThat(header(retry, "x-retry-count")).isEqualTo("1");
+			assertThat(onlineCalls).hasValue(++expectedCalls);
+			assertThat(inStoreCalls).hasValue(0);
+			onlineStatus.set(201);
+		}
+		assertThat(pollQueueMessageCount(properties.topology().deadLetterQueue())).isZero();
+	}
+
+	@Test
+	void usesRetryAfterToRoundUpToTheNextConfiguredTier() throws Exception {
+		onlineStatus.set(429);
+		onlineRetryAfter.set("6");
+		publishOrder(readFixture("fixtures/valid/online-order.json"));
+
+		GetResponse retry = awaitRetry(3);
+
+		assertThat(header(retry, "x-retry-count")).isEqualTo("1");
+		assertThat(onlineCalls).hasValue(1);
+	}
+
+	@Test
+	void retriesAConfiguredDownstreamResponseTimeout() throws Exception {
+		onlineDelayMillis.set(700);
+		publishOrder(readFixture("fixtures/valid/online-order.json"));
+
+		GetResponse retry = awaitRetry(0);
+
+		assertThat(header(retry, "x-retry-count")).isEqualTo("1");
+		assertThat(onlineCalls).hasValue(1);
+	}
+
+	@Test
+	void deadLettersNonRetryableResponsesWithoutPublishingARetry() throws Exception {
+		onlineStatus.set(400);
+		publishOrder(readFixture("fixtures/valid/online-order.json"));
+
+		GetResponse deadLetter = awaitDeadLetter();
+
+		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("non_retryable_http_status");
+		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
+		assertThat(onlineCalls).hasValue(1);
+		assertNoRetryMessages();
+	}
+
+	@Test
+	void deadLettersAfterTheConfiguredNumberOfRetries() throws Exception {
+		onlineStatus.set(503);
+		publishOrder(readFixture("fixtures/valid/online-order.json"));
+
+		GetResponse deadLetter = awaitDeadLetter();
+
+		assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("retries_exhausted");
+		assertThat(header(deadLetter, "x-retry-count")).isEqualTo("3");
+		assertThat(onlineCalls).hasValue(4);
+		assertNoRetryMessages();
+	}
+
+	@Test
+	void incrementsRetryCountWhenPublishingTheNextApplicationRetry() throws Exception {
+		onlineStatus.set(503);
+		publishOrder(readFixture("fixtures/valid/online-order.json"), 1);
+
+		GetResponse retry = awaitRetry(1);
+
+		assertThat(header(retry, "x-retry-count")).isEqualTo("2");
+		assertThat(onlineCalls).hasValue(1);
+	}
+
 	private void publishOrder(byte[] body) {
 		publishOrder(body, null);
 	}
@@ -220,6 +313,17 @@ class OrderRoutingIntegrationTests {
 		}
 	}
 
+	private GetResponse awaitRetry(int tierIndex) throws Exception {
+		try (Connection connection = connectionFactory.createConnection();
+				Channel channel = connection.createChannel(false)) {
+			String queue = properties.topology().retryQueues().get(tierIndex);
+			GetResponse message = pollForMessage(channel, queue);
+			assertThat(message).as("Expected retry publication in queue %s", queue).isNotNull();
+			channel.basicAck(message.getEnvelope().getDeliveryTag(), false);
+			return message;
+		}
+	}
+
 	private void assertNoDeadLettersOrRetries() throws Exception {
 		assertThat(pollQueueMessageCount(properties.topology().deadLetterQueue())).isZero();
 		assertNoRetryMessages();
@@ -240,7 +344,7 @@ class OrderRoutingIntegrationTests {
 
 	private static GetResponse pollForMessage(Channel channel, String queue)
 			throws IOException, InterruptedException {
-		long deadline = System.nanoTime() + 5_000_000_000L;
+		long deadline = System.nanoTime() + 15_000_000_000L;
 		while (System.nanoTime() < deadline) {
 			GetResponse message = channel.basicGet(queue, false);
 			if (message != null) {
@@ -302,7 +406,31 @@ class OrderRoutingIntegrationTests {
 		try (exchange) {
 			body.set(exchange.getRequestBody().readAllBytes());
 			calls.incrementAndGet();
-			exchange.sendResponseHeaders(status.get(), -1);
+			int responseStatus = status.get();
+			int delayMillis = exchange.getRequestURI().getPath().startsWith("/online/")
+					? onlineDelayMillis.get()
+					: 0;
+			String retryAfter = exchange.getRequestURI().getPath().startsWith("/online/")
+					? onlineRetryAfter.get()
+					: null;
+			if (retryAfter != null) {
+				exchange.getResponseHeaders().set("Retry-After", retryAfter);
+			}
+			if (delayMillis > 0) {
+				try {
+					Thread.sleep(delayMillis);
+				} catch (InterruptedException exception) {
+					Thread.currentThread().interrupt();
+					throw new IOException("Downstream test response was interrupted.", exception);
+				}
+			}
+			try {
+				exchange.sendResponseHeaders(responseStatus, -1);
+			} catch (IOException exception) {
+				if (delayMillis == 0) {
+					throw exception;
+				}
+			}
 		}
 	}
 

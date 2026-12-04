@@ -17,8 +17,8 @@
 
 ## 4. Bounded Downstream Retries
 
-- [ ] 4.1 Add configured HTTP connect/response timeouts and classify timeouts, `408`, `429`, and `5xx` as transient while treating other unexpected responses as terminal; verify response classification and timeout behavior with a controllable HTTP test server.
-- [ ] 4.2 Implement the three-retry default with 1/5/15-second backoff, bounded delay tiers through 60 seconds, and valid `Retry-After` handling for `429`; verify retry counts, delay selection, exhaustion, and that broker redelivery does not itself increment the count.
+- [x] 4.1 Add configured HTTP connect/response timeouts and classify timeouts, `408`, `429`, and `5xx` as transient while treating other unexpected responses as terminal; verify response classification and timeout behavior with a controllable HTTP test server.
+- [x] 4.2 Implement the three-retry default with 1/5/15-second backoff, bounded delay tiers through 60 seconds, and valid `Retry-After` handling for `429`; verify retry counts, delay selection, exhaustion, and that broker redelivery does not itself increment the count.
 
 ## 5. Dead-Letter Diagnostics and End-to-End Reliability
 
