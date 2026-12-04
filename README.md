@@ -68,3 +68,18 @@ The readiness endpoint reports healthy only when configuration is valid and the 
 ```sh
 curl --fail http://localhost:8080/actuator/health/readiness
 ```
+
+## Metrics
+
+The Router exposes Spring runtime and HTTP metrics, plus Prometheus-format metrics, through Actuator:
+
+```sh
+curl --fail http://localhost:8080/actuator/prometheus
+```
+
+The delivery metrics use bounded labels only:
+
+- `food_order_delivery_total` counts confirmed `success`, `retry`, and `dead_letter` outcomes by `order_type`, `outcome`, and `failure_category`.
+- `food_order_delivery_duration_seconds` records downstream HTTP attempt latency by `order_type` and exports histogram buckets for percentile queries.
+
+Order IDs, product IDs, payload values, raw status codes, and exception messages are not metric labels. Only the `health` and `prometheus` Actuator endpoints are exposed.

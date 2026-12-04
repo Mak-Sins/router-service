@@ -18,6 +18,9 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.GetResponse;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -86,6 +89,9 @@ class OrderRoutingIntegrationTests {
 	@Autowired
 	private RouterProperties properties;
 
+	@Autowired
+	private MeterRegistry meterRegistry;
+
 	@DynamicPropertySource
 	static void configureServices(DynamicPropertyRegistry registry) {
 		registry.add("RABBITMQ_HOST", rabbit::getHost);
@@ -150,6 +156,39 @@ class OrderRoutingIntegrationTests {
 		assertThat(inStoreBody.get()).containsExactly(inStoreOrder);
 		assertThat(onlineCalls).hasValue(1);
 		assertNoDeadLettersOrRetries();
+	}
+
+	@Test
+	void recordsConfirmedSuccessRetryAndDeadLetterOutcomes() throws Exception {
+		byte[] order = readFixture("fixtures/valid/online-order.json");
+		double successBefore = deliveryOutcome(
+				"success", OrderDeliveryMetrics.FailureCategory.NONE);
+		double retryBefore = deliveryOutcome(
+				"retry", OrderDeliveryMetrics.FailureCategory.TRANSIENT_HTTP_STATUS);
+		double deadLetterBefore = deliveryOutcome(
+				"dead_letter", OrderDeliveryMetrics.FailureCategory.NON_RETRYABLE_HTTP_STATUS);
+		long attemptsBefore = deliveryAttemptCount();
+
+		publishOrder(order);
+		await(() -> onlineCalls.get() == 1);
+		await(() -> deliveryOutcome(
+				"success", OrderDeliveryMetrics.FailureCategory.NONE) == successBefore + 1);
+
+		onlineStatus.set(503);
+		publishOrder(order);
+		GetResponse retry = awaitRetry(0);
+		assertThat(retry.getBody()).containsExactly(order);
+		await(() -> deliveryOutcome(
+				"retry", OrderDeliveryMetrics.FailureCategory.TRANSIENT_HTTP_STATUS) == retryBefore + 1);
+
+		onlineStatus.set(400);
+		publishOrder(order);
+		GetResponse deadLetter = awaitDeadLetter();
+		assertThat(deadLetter.getBody()).containsExactly(order);
+		await(() -> deliveryOutcome(
+				"dead_letter",
+				OrderDeliveryMetrics.FailureCategory.NON_RETRYABLE_HTTP_STATUS) == deadLetterBefore + 1);
+		await(() -> deliveryAttemptCount() == attemptsBefore + 3);
 	}
 
 	@Test
@@ -318,6 +357,23 @@ class OrderRoutingIntegrationTests {
 				properties.topology().inputExchange(),
 				properties.topology().inputRoutingKey(),
 				new Message(body, messageProperties));
+	}
+
+	private double deliveryOutcome(String outcome, OrderDeliveryMetrics.FailureCategory failureCategory) {
+		Counter counter = meterRegistry.find(OrderDeliveryMetrics.DELIVERY_COUNTER)
+				.tags(
+						"order_type", "online",
+						"outcome", outcome,
+						"failure_category", failureCategory.label())
+				.counter();
+		return counter == null ? 0 : counter.count();
+	}
+
+	private long deliveryAttemptCount() {
+		Timer timer = meterRegistry.find(OrderDeliveryMetrics.DELIVERY_DURATION)
+				.tag("order_type", "online")
+				.timer();
+		return timer == null ? 0 : timer.count();
 	}
 
 	private static void assertDiagnosticHeadersPreserved(GetResponse message) {
