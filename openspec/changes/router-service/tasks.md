@@ -27,4 +27,4 @@
 
 ## 6. Container Packaging and Runbook
 
-- [ ] 6.1 Add a multi-stage Java 21 Dockerfile and `.dockerignore`, run as a non-root user, and document build/run configuration, topology settings, retry defaults, and readiness; verify the image builds, the container runs as non-root, and readiness passes against RabbitMQ.
+- [x] 6.1 Add a multi-stage Java 21 Dockerfile and `.dockerignore`, run as a non-root user, and document build/run configuration, topology settings, retry defaults, and readiness; verify the image builds, the container runs as non-root, and readiness passes against RabbitMQ.
