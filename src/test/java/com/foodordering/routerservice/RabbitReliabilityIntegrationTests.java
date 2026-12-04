@@ -216,6 +216,51 @@ class RabbitReliabilityIntegrationTests {
 		}
 	}
 
+	@Test
+	void leavesSourceUnacknowledgedAndPreservesRetryCountWhenRetryPublicationIsUnroutable()
+			throws Exception {
+		RouterProperties.Topology topology = properties.topology();
+		String retryQueue = topology.retryQueues().get(0);
+		Binding binding = new Binding(
+				retryQueue,
+				DestinationType.QUEUE,
+				topology.retryExchange(),
+				retryQueue,
+				null);
+		rabbitTemplate.send(topology.inputExchange(), topology.inputRoutingKey(), message(1));
+		rabbitAdmin.removeBinding(binding);
+
+		Connection connection = connectionFactory.createConnection();
+		Channel channel = connection.createChannel(false);
+		try {
+			GetResponse delivery = pollForDelivery(channel, topology.inputQueue());
+			assertThat(delivery).isNotNull();
+
+			assertThatThrownBy(() -> publisher.publishRetryAndAcknowledge(
+					toMessage(delivery),
+					retryQueue,
+					channel,
+					delivery.getEnvelope().getDeliveryTag()))
+					.isInstanceOf(IllegalStateException.class)
+					.hasMessageContaining("unroutable");
+			assertThat(channel.basicGet(topology.inputQueue(), false)).isNull();
+			assertThat(rabbitTemplate.receive(retryQueue, 100)).isNull();
+		} finally {
+			channel.abort();
+			connection.close();
+			rabbitAdmin.declareBinding(binding);
+		}
+
+		try (Connection redeliveryConnection = connectionFactory.createConnection();
+				Channel redeliveryChannel = redeliveryConnection.createChannel(false)) {
+			GetResponse redelivered = pollForDelivery(redeliveryChannel, topology.inputQueue());
+			assertThat(redelivered).isNotNull();
+			assertThat(redelivered.getBody()).containsExactly(BODY);
+			assertThat(redelivered.getProps().getHeaders().get("x-retry-count")).isEqualTo(1);
+			redeliveryChannel.basicAck(redelivered.getEnvelope().getDeliveryTag(), false);
+		}
+	}
+
 	private String queueInfo(String queueName) {
 		String credentials = Base64.getEncoder().encodeToString(
 				(RABBITMQ_USER + ":" + RABBITMQ_PASSWORD).getBytes(StandardCharsets.UTF_8));
