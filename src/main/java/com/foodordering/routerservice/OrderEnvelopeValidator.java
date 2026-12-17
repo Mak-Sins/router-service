@@ -3,6 +3,7 @@ package com.foodordering.routerservice;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import org.springframework.stereotype.Component;
@@ -16,6 +17,12 @@ public class OrderEnvelopeValidator {
 
 	private static final Pattern UUID_PATTERN = Pattern.compile(
 			"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+	private static final Set<String> SUPPORTED_CITIES = Set.of(
+			"Beograd", "Novi Sad", "Niš", "Kragujevac", "Subotica");
+	private static final Set<String> SUPPORTED_STREETS = Set.of(
+			"Nigrutinova", "Moskrijeva", "Mikrijeva", "Teslina", "Ajnštajnova",
+			"Duleta Pacova", "Maksimova", "Babina", "Dedina", "Ćalova", "Kevina",
+			"Kevina Pantera", "Lebronova");
 
 	private final ObjectMapper objectMapper;
 
@@ -39,7 +46,10 @@ public class OrderEnvelopeValidator {
 		if (schemaVersion == null || !schemaVersion.isNumber()) {
 			return ValidationResult.invalid(FailureReason.INVALID_ORDER);
 		}
-		if (schemaVersion.decimalValue().compareTo(BigDecimal.ONE) != 0) {
+		BigDecimal version = schemaVersion.decimalValue();
+		boolean isV1 = version.compareTo(BigDecimal.ONE) == 0;
+		boolean isV2 = version.compareTo(BigDecimal.valueOf(2)) == 0;
+		if (!isV1 && !isV2) {
 			return ValidationResult.invalid(FailureReason.UNSUPPORTED_SCHEMA_VERSION);
 		}
 
@@ -61,8 +71,49 @@ public class OrderEnvelopeValidator {
 				|| !isValidItems(order.get("items"))) {
 			return ValidationResult.invalid(FailureReason.INVALID_ORDER);
 		}
+		if (isV2 && !isValidV2Fulfillment(order, supportedOrderType)) {
+			return ValidationResult.invalid(FailureReason.INVALID_ORDER);
+		}
 
 		return ValidationResult.valid(supportedOrderType);
+	}
+
+	private static boolean isValidV2Fulfillment(JsonNode order, OrderType orderType) {
+		JsonNode fulfillmentType = order.get("fulfillmentType");
+		if (fulfillmentType == null || !fulfillmentType.isString()) {
+			return false;
+		}
+
+		return switch (orderType) {
+			case ONLINE -> "DELIVERY".equals(fulfillmentType.stringValue())
+					&& isValidDeliveryAddress(order.get("deliveryAddress"));
+			case IN_STORE -> switch (fulfillmentType.stringValue()) {
+				case "DELIVERY" -> isValidDeliveryAddress(order.get("deliveryAddress"));
+				case "PICKUP" -> order.get("deliveryAddress") == null
+						|| isValidDeliveryAddress(order.get("deliveryAddress"));
+				default -> false;
+			};
+		};
+	}
+
+	private static boolean isValidDeliveryAddress(JsonNode address) {
+		if (address == null || !address.isObject()) {
+			return false;
+		}
+
+		JsonNode city = address.get("city");
+		JsonNode streetName = address.get("streetName");
+		JsonNode houseNumber = address.get("houseNumber");
+		if (city == null || !city.isString() || !SUPPORTED_CITIES.contains(city.stringValue())
+				|| streetName == null || !streetName.isString()
+				|| !SUPPORTED_STREETS.contains(streetName.stringValue())
+				|| houseNumber == null || !houseNumber.isNumber()
+				|| !isInteger(houseNumber)
+				|| houseNumber.decimalValue().compareTo(BigDecimal.ONE) < 0
+				|| houseNumber.decimalValue().compareTo(BigDecimal.valueOf(50)) > 0) {
+			return false;
+		}
+		return address.size() == 3;
 	}
 
 	private static boolean isValidOrderId(JsonNode orderId) {
@@ -103,6 +154,10 @@ public class OrderEnvelopeValidator {
 			}
 		}
 		return true;
+	}
+
+	private static boolean isInteger(JsonNode value) {
+		return value.decimalValue().stripTrailingZeros().scale() <= 0;
 	}
 
 	public enum FailureReason {
