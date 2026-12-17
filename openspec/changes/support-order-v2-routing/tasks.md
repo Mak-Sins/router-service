@@ -6,4 +6,4 @@
 
 ## 2. RabbitMQ Routing Integration
 
-- [ ] 2.1 Add Router-local V2 integration cases for online delivery, in-store delivery and pickup, unchanged downstream payload bytes, and invalid V2/V3 dead-lettering without HTTP calls or retries; run `OrderRoutingIntegrationTests` and confirm existing retry/timeout cases still pass.
+- [x] 2.1 Add Router-local V2 integration cases for online delivery, in-store delivery and pickup, unchanged downstream payload bytes, and invalid V2/V3 dead-lettering without HTTP calls or retries; run `OrderRoutingIntegrationTests` and confirm existing retry/timeout cases still pass.

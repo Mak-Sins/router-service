@@ -55,6 +55,8 @@ class OrderRoutingIntegrationTests {
 	private static final Map<String, Object> DIAGNOSTIC_HEADERS = Map.of(
 			"trace-id", "trace-test",
 			"x-correlation-id", "correlation-test");
+	private static final String VALID_DELIVERY_ADDRESS =
+			"{\"city\":\"Beograd\",\"streetName\":\"Nigrutinova\",\"houseNumber\":10}";
 	private static final Path PLATFORM_CONTRACTS = platformContractsPath();
 	private static final HttpServer downstreamServer = startDownstreamServer();
 	private static final AtomicInteger onlineStatus = new AtomicInteger(201);
@@ -156,6 +158,75 @@ class OrderRoutingIntegrationTests {
 		assertThat(inStoreBody.get()).containsExactly(inStoreOrder);
 		assertThat(onlineCalls).hasValue(1);
 		assertNoDeadLettersOrRetries();
+	}
+
+	@Test
+	void routesValidV2OrdersUnchangedToOnlyTheirMatchingService() throws Exception {
+		byte[] onlineDelivery = order(
+				2, "33333333-3333-4333-8333-333333333333", "ONLINE", "DELIVERY",
+				VALID_DELIVERY_ADDRESS);
+		publishOrder(onlineDelivery);
+
+		await(() -> onlineCalls.get() == 1);
+		assertThat(onlineBody.get()).containsExactly(onlineDelivery);
+		assertThat(inStoreCalls).hasValue(0);
+
+		byte[] inStoreDelivery = order(
+				2, "44444444-4444-4444-8444-444444444444", "IN_STORE", "DELIVERY",
+				VALID_DELIVERY_ADDRESS);
+		publishOrder(inStoreDelivery);
+
+		await(() -> inStoreCalls.get() == 1);
+		assertThat(inStoreBody.get()).containsExactly(inStoreDelivery);
+		assertThat(onlineCalls).hasValue(1);
+
+		byte[] inStorePickup = order(
+				2, "55555555-5555-4555-8555-555555555555", "IN_STORE", "PICKUP", null);
+		publishOrder(inStorePickup);
+
+		await(() -> inStoreCalls.get() == 2);
+		assertThat(inStoreBody.get()).containsExactly(inStorePickup);
+		assertThat(onlineCalls).hasValue(1);
+		assertNoDeadLettersOrRetries();
+	}
+
+	@Test
+	void deadLettersInvalidV2AndV3OrdersWithoutHttpCallsOrRetries() throws Exception {
+		List<byte[]> invalidV2Orders = List.of(
+				order(2, "66666666-6666-4666-8666-666666666666", "ONLINE", "PICKUP",
+						VALID_DELIVERY_ADDRESS),
+				order(2, "77777777-7777-4777-8777-777777777777", "ONLINE", "DELIVERY", null),
+				order(2, "88888888-8888-4888-8888-888888888888", "IN_STORE", "DELIVERY",
+						"{\"city\":\"Unsupported\",\"streetName\":\"Nigrutinova\",\"houseNumber\":10}"),
+				order(2, "99999999-9999-4999-8999-999999999999", "IN_STORE", "CURBSIDE",
+						VALID_DELIVERY_ADDRESS));
+
+		for (byte[] invalidOrder : invalidV2Orders) {
+			publishOrder(invalidOrder, null, DIAGNOSTIC_HEADERS);
+			GetResponse deadLetter = awaitDeadLetter();
+
+			assertThat(deadLetter.getBody()).containsExactly(invalidOrder);
+			assertThat(header(deadLetter, "x-retry-count")).isEqualTo("0");
+			assertThat(header(deadLetter, "x-failure-reason")).isEqualTo("invalid_order");
+			assertDiagnosticHeadersPreserved(deadLetter);
+			assertThat(onlineCalls).hasValue(0);
+			assertThat(inStoreCalls).hasValue(0);
+			assertNoRetryMessages();
+		}
+
+		byte[] v3Order = order(
+				3, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "ONLINE", "DELIVERY",
+				VALID_DELIVERY_ADDRESS);
+		publishOrder(v3Order, null, DIAGNOSTIC_HEADERS);
+		GetResponse v3DeadLetter = awaitDeadLetter();
+
+		assertThat(v3DeadLetter.getBody()).containsExactly(v3Order);
+		assertThat(header(v3DeadLetter, "x-retry-count")).isEqualTo("0");
+		assertThat(header(v3DeadLetter, "x-failure-reason")).isEqualTo("unsupported_schema_version");
+		assertDiagnosticHeadersPreserved(v3DeadLetter);
+		assertThat(onlineCalls).hasValue(0);
+		assertThat(inStoreCalls).hasValue(0);
+		assertNoRetryMessages();
 	}
 
 	@Test
@@ -341,6 +412,24 @@ class OrderRoutingIntegrationTests {
 		publishOrder(body, null);
 	}
 
+	private static byte[] order(
+			int schemaVersion,
+			String orderId,
+			String orderType,
+			String fulfillmentType,
+			String deliveryAddress) {
+		String deliveryAddressField = deliveryAddress == null
+				? ""
+				: ",\"deliveryAddress\":" + deliveryAddress;
+		String body = """
+				{"schemaVersion":%d,"orderId":"%s","orderType":"%s",
+				"submittedAt":"2026-12-02T10:00:00Z",
+				"items":[{"productId":"burger","quantity":2}],
+				"fulfillmentType":"%s"%s}
+				""".formatted(schemaVersion, orderId, orderType, fulfillmentType, deliveryAddressField);
+		return body.getBytes(StandardCharsets.UTF_8);
+	}
+
 	private void publishOrder(byte[] body, Object retryCount) {
 		publishOrder(body, retryCount, Map.of());
 	}
@@ -440,9 +529,6 @@ class OrderRoutingIntegrationTests {
 	}
 
 	private static String expectedFailureReason(String fixtureName) {
-		if ("unsupported-schema-version.json".equals(fixtureName)) {
-			return "unsupported_schema_version";
-		}
 		if ("unsupported-order-type.json".equals(fixtureName)) {
 			return "unsupported_order_type";
 		}
